@@ -1,0 +1,18 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Tokens for components; page chrome uses Tailwind on <body> in layout.tsx */
+:root {
+  --background: #fafafa;
+  --foreground: #18181b;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  /* Color/background come from layout.tsx utilities so embeds/OS theme cannot wash out text */
+  font-family: Arial, Helvetica, sans-serif;
+}

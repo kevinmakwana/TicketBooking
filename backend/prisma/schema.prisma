@@ -1,0 +1,168 @@
+generator client {
+  provider = "prisma-client-js"
+  /// Avoid hoisted root `node_modules/@prisma/client` (stale schema) in npm workspaces.
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Hardcoded host / user for demo (no auth)
+model Host {
+  id     String  @id @default(uuid()) @db.Uuid
+  name   String
+  events Event[]
+}
+
+model Event {
+  id     String @id @default(uuid()) @db.Uuid
+  hostId String @map("host_id") @db.Uuid
+  title  String
+  /// ISO 4217 code; amounts on this event are stored in paise when INR
+  currency String @default("INR") @db.VarChar(3)
+  /// GST rate as decimal fraction, e.g. 0.18 for 18%
+  gstRate Decimal @default(0.18) @map("gst_rate") @db.Decimal(5, 4)
+
+  /// After this instant, cancellations are rejected (null = no cutoff)
+  cancellationCutoffAt DateTime? @map("cancellation_cutoff_at")
+  /// Flat fee in paise deducted from refund per ticket (when currency is INR)
+  cancellationFeeFlatPaise Int @default(0) @map("cancellation_fee_flat_paise")
+  /// Percentage fee 0–100 on pre-GST net line; combined with flat as feeTotal = flat + round(net * percent/100) (see refund.ts)
+  cancellationFeePercent Int @default(0) @map("cancellation_fee_percent")
+
+  host   Host         @relation(fields: [hostId], references: [id])
+  tiers  TicketTier[]
+  orders Order[]
+}
+
+/// Per-tier inventory and dynamic pricing configuration.
+model TicketTier {
+  id      String @id @default(uuid()) @db.Uuid
+  eventId String @map("event_id") @db.Uuid
+  name    String
+  sort    Int    @default(0)
+
+  /// Base list price in paise (when event currency is INR)
+  basePricePaise Int @map("base_price_paise")
+  capacity       Int
+
+  /// When (sold+reserved)/capacity * 100 > threshold1, apply bump1
+  threshold1Pct Int @default(70) @map("threshold_1_pct")
+  bump1Pct      Int @default(10) @map("bump_1_pct") // e.g. 10 => +10% on base
+
+  threshold2Pct Int @default(90) @map("threshold_2_pct")
+  bump2Pct      Int @default(10) @map("bump_2_pct") // applied on top of post-bump1 price
+
+  event         Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  orderTickets  OrderTicket[]
+  promoTierRefs PromoCodeTier[]
+}
+
+model PromoCode {
+  id          String    @id @default(uuid()) @db.Uuid
+  code        String    @unique
+  description String?
+  /// percentage (0-100) discount on eligible subtotal, OR flat off in paise if isFlat
+  discountPercent Int?  @map("discount_percent")
+  discountFlatPaise Int?  @map("discount_flat_paise")
+  isFlat          Boolean @default(false) @map("is_flat")
+
+  maxUses   Int?      @map("max_uses")
+  usedCount Int       @default(0) @map("used_count")
+  /// Minimum eligible subtotal in paise (when currency is INR)
+  minOrderAmountPaise Int @default(0) @map("min_order_amount_paise")
+
+  validFrom DateTime? @map("valid_from")
+  validTo   DateTime? @map("valid_to")
+
+  tierRestrictions PromoCodeTier[]
+  orders           Order[]
+}
+
+/// Empty = applies to all tiers; if rows exist, only those tiers
+model PromoCodeTier {
+  promoCodeId String @map("promo_code_id") @db.Uuid
+  tierId      String @map("tier_id") @db.Uuid
+
+  promo PromoCode  @relation(fields: [promoCodeId], references: [id], onDelete: Cascade)
+  tier  TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
+
+  @@id([promoCodeId, tierId])
+}
+
+enum OrderStatus {
+  pending_payment
+  paid
+  expired
+  cancelled
+}
+
+model Order {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id")
+
+  eventId String @map("event_id") @db.Uuid
+  event   Event  @relation(fields: [eventId], references: [id])
+
+  status OrderStatus @default(pending_payment)
+
+  promoCodeId String?    @map("promo_code_id") @db.Uuid
+  promoCode   PromoCode? @relation(fields: [promoCodeId], references: [id])
+
+  /// Snapshot when promo applied (for display)
+  promoSnapshotJson String? @map("promo_snapshot_json")
+
+  /// All money fields in paise (when currency is INR); see Event.currency
+  subtotalPaise Int @map("subtotal_paise")
+  discountPaise Int @default(0) @map("discount_paise")
+  taxablePaise  Int @map("taxable_paise") // amount GST applies to (after discount)
+  gstPaise      Int @map("gst_paise")
+  totalPaise    Int @map("total_paise")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  expiresAt DateTime @map("expires_at")
+  paidAt    DateTime? @map("paid_at")
+
+  paymentAttempts Int @default(0) @map("payment_attempts")
+
+  tickets OrderTicket[]
+}
+
+/// One row per seat/ticket — enables per-attendee data and independent cancellation.
+enum OrderTicketStatus {
+  reserved // unpaid hold
+  active
+  cancelled
+}
+
+model OrderTicket {
+  id      String @id @default(uuid()) @db.Uuid
+  orderId String @map("order_id") @db.Uuid
+  tierId  String @map("tier_id") @db.Uuid
+
+  order Order      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  tier  TicketTier @relation(fields: [tierId], references: [id])
+
+  status OrderTicketStatus @default(reserved)
+
+  /// Locked unit price in paise (pre-discount, pre-GST) at reservation/checkout — never changes for refund math
+  unitPriceLockedPaise Int @map("unit_price_locked_paise")
+
+  /// Allocated share of order discount in paise, snapshot at payment success
+  allocatedDiscountPaise Int @default(0) @map("allocated_discount_paise")
+
+  /// Pre-tax line amount after discount allocation (paise)
+  netLinePaise Int @map("net_line_paise")
+  gstSharePaise Int @map("gst_share_paise")
+
+  attendeeName  String? @map("attendee_name")
+  attendeeEmail String? @map("attendee_email")
+
+  cancelledAt DateTime? @map("cancelled_at")
+  /// Refund amount in paise (including proportional GST return to customer)
+  refundPaise Int? @map("refund_paise")
+
+  createdAt DateTime @default(now()) @map("created_at")
+}

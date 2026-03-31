@@ -1,0 +1,9 @@
+node_modules/
+dist/
+# Prisma client (regenerate with `cd backend && npx prisma generate`)
+backend/src/generated/
+.next/
+.env
+.env.local
+*.log
+.DS_Store
